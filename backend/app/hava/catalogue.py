@@ -1,0 +1,339 @@
+"""Moloni writes outside the invoice pipeline: loose products, stock entries, and
+fixing or deleting a supplier-invoice draft that is not closed yet.
+
+Every function takes `dry_run`: it validates everything and returns what it would do,
+without writing. Hava runs the dry run first, shows it to the team, and only runs the
+real thing after a clear "sim" in the group.
+
+All checks happen before the first write, so a bad line refuses the whole batch."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.agent.applier import MAX_REFERENCE_LEN, _build_product_insert_body, _moloni_error_detail
+from app.moloni_categories import fetch_categories_level
+from app.moloni_client import MoloniClient
+from app.moloni_invoices import build_supplier_invoice_update
+
+LISBON = ZoneInfo("Europe/Lisbon")
+UNIT_ID = 2104808  # "Unidade", used by the whole catalogue
+TAXES = {23.0: 2537703, 13.0: 2537713, 6.0: 2537708}  # IVA Normal / Intermédio / Reduzido
+MAX_BATCH = 100
+# Header fields of a draft Hava may change. `status` is not here: closing stays in Moloni.
+DRAFT_HEADER_FIELDS = {"date", "expiration_date", "supplier_id", "your_reference", "our_reference",
+                       "notes", "financial_discount", "maturity_date_id"}
+DRAFT_LINE_FIELDS = {"qty", "price", "discount", "name", "summary"}
+
+
+class CatalogueError(Exception):
+    pass
+
+
+def _tax_rate(raw: Any) -> float:
+    s = str(raw if raw is not None else "23").strip().rstrip("%").replace(",", ".")
+    try:
+        rate = float(s)
+    except ValueError:
+        raise CatalogueError(f"tax {raw!r} is not a rate like \"23%\"") from None
+    if rate not in TAXES:
+        raise CatalogueError(f"tax {raw!r}: only 23%, 13% or 6% (exempt products are not supported here)")
+    return rate
+
+
+async def find_by_reference(m: MoloniClient, cid: int, reference: str) -> dict[str, Any] | None:
+    hits = await m.post("products/getByReference", {"company_id": cid, "reference": reference, "exact": 1})
+    for p in hits if isinstance(hits, list) else []:
+        if str(p.get("reference", "")).strip().upper() == reference.strip().upper():
+            return p
+    return None
+
+
+def _product_out(p: dict[str, Any]) -> dict[str, Any]:
+    price = float(p.get("price") or 0)
+    # On a product, a tax's `value` is the euro amount; the rate is in tax.value.
+    vat = sum(float(t.get("value") or 0) for t in p.get("taxes") or [])
+    return {
+        "product_id": int(p["product_id"]),
+        "reference": p.get("reference", ""),
+        "name": p.get("name", ""),
+        "category_id": int(p.get("category_id") or 0),
+        "price_no_vat": price,
+        "pvp_with_vat": round(price + vat, 2),
+        "has_stock": int(p.get("has_stock") or 0) == 1,
+        "stock": float(p.get("stock") or 0),
+    }
+
+
+# ── create-product ─────────────────────────────────────────────────────────────
+
+def _product_spec(raw: Any, n: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise CatalogueError(f"product {n}: must be an object")
+    ref = str(raw.get("reference") or "").strip()
+    name = str(raw.get("name") or "").strip()
+    if not ref or not name:
+        raise CatalogueError(f"product {n}: reference and name are required")
+    if len(ref) > MAX_REFERENCE_LEN:
+        raise CatalogueError(f"product {n} ({ref}): reference longer than {MAX_REFERENCE_LEN} characters")
+    try:
+        cat = int(raw.get("category_id"))
+        pvp = float(str(raw.get("pvp_with_vat")).replace(",", "."))
+    except (TypeError, ValueError):
+        raise CatalogueError(f"product {n} ({ref}): category_id and pvp_with_vat must be numbers") from None
+    if pvp <= 0:
+        raise CatalogueError(f"product {n} ({ref}): pvp_with_vat must be > 0")
+    rate = _tax_rate(raw.get("tax"))
+    has_stock = raw.get("has_stock", True)
+    if not isinstance(has_stock, bool):
+        raise CatalogueError(f"product {n} ({ref}): has_stock must be true or false")
+    price = round(pvp / (1 + rate / 100), 4)
+    return {
+        "reference": ref,
+        "name": name,
+        "summary": str(raw.get("summary") or "").strip(),
+        "ean": str(raw.get("ean") or "").strip(),
+        "category_id": cat,
+        "subcategory_name": str(raw.get("subcategory_name") or "").strip().upper(),
+        "pvp_with_vat": pvp,
+        "tax": rate,
+        "has_stock": has_stock,
+        "price_no_vat": price,
+        "pvp_check": round(price * (1 + rate / 100), 2),
+    }
+
+
+async def create_products(m: MoloniClient, cid: int, items: list[Any], *, dry_run: bool) -> dict[str, Any]:
+    if not items:
+        raise CatalogueError("nothing to create: send one product or a list")
+    if len(items) > MAX_BATCH:
+        raise CatalogueError(f"at most {MAX_BATCH} products at a time")
+    specs = [_product_spec(raw, i + 1) for i, raw in enumerate(items)]
+    seen: set[str] = set()
+    for s in specs:
+        key = s["reference"].upper()
+        if key in seen:
+            raise CatalogueError(f"reference {s['reference']} appears twice in the list")
+        seen.add(key)
+
+    # Categories: the parent must exist; a subcategory is found by name or created under it.
+    cats: dict[int, dict[str, Any]] = {}
+    subcats: dict[int, dict[str, int]] = {}
+    for cat_id in sorted({s["category_id"] for s in specs}):
+        c = await m.post("productCategories/getOne", {"company_id": cid, "category_id": cat_id})
+        if not isinstance(c, dict) or not c.get("category_id"):
+            raise CatalogueError(f"category {cat_id} does not exist in Moloni")
+        cats[cat_id] = c
+        subcats[cat_id] = {
+            str(x.get("name", "")).strip().upper(): int(x["category_id"])
+            for x in await fetch_categories_level(m, cid, cat_id) or []
+        }
+
+    results: list[dict[str, Any]] = []
+    to_create: list[dict[str, Any]] = []
+    for s in specs:
+        existing = await find_by_reference(m, cid, s["reference"])
+        if existing:
+            results.append({"reference": s["reference"], "created": False,
+                            "reason": "reference already exists", "existing": _product_out(existing)})
+        else:
+            to_create.append(s)
+
+    new_subcats = sorted({(s["category_id"], s["subcategory_name"]) for s in to_create
+                          if s["subcategory_name"] and s["subcategory_name"] not in subcats[s["category_id"]]})
+
+    def plan(s: dict[str, Any]) -> dict[str, Any]:
+        parent = cats[s["category_id"]]["name"]
+        return {
+            "reference": s["reference"], "name": s["name"],
+            "category": f"{parent} / {s['subcategory_name']}" if s["subcategory_name"] else parent,
+            "price_no_vat": s["price_no_vat"], "tax": f"{s['tax']:g}%",
+            "pvp_with_vat": s["pvp_with_vat"], "pvp_check": s["pvp_check"], "has_stock": s["has_stock"],
+        }
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "would_create": [plan(s) for s in to_create],
+            "would_create_subcategories": [f"{cats[c]['name']} / {n}" for c, n in new_subcats],
+            "refused": results,
+        }
+
+    for cat_id, sub in new_subcats:
+        res = await m.post("productCategories/insert", {"company_id": cid, "parent_id": cat_id, "name": sub,
+                                                       "description": "", "pos_enabled": 1})
+        new_id = int(res.get("category_id", 0)) if isinstance(res, dict) else 0
+        if not new_id:
+            raise CatalogueError(f"Moloni did not create subcategory {sub}: {_moloni_error_detail(res)}")
+        subcats[cat_id][sub] = new_id
+
+    for s in to_create:
+        target = subcats[s["category_id"]].get(s["subcategory_name"], s["category_id"])
+        body = _build_product_insert_body(
+            cid, reference=s["reference"], name=s["name"], summary=s["summary"], price=s["price_no_vat"],
+            category_id=target, unit_id=UNIT_ID, tax_id=TAXES[s["tax"]], tax_value=s["tax"],
+        )
+        body["ean"] = s["ean"]
+        body["has_stock"] = 1 if s["has_stock"] else 0
+        try:
+            res = await m.post("products/insert", body)
+        except Exception as e:  # noqa: BLE001 — report per product, keep going
+            res = str(e)
+        pid = int(res.get("product_id", 0)) if isinstance(res, dict) else 0
+        if pid:
+            results.append({"created": True, "product_id": pid, **plan(s)})
+        else:
+            results.append({"reference": s["reference"], "created": False,
+                            "reason": f"Moloni refused: {_moloni_error_detail(res)}"})
+    return {
+        "dry_run": False,
+        "created": sum(1 for r in results if r.get("created")),
+        "subcategories_created": [f"{cats[c]['name']} / {n}" for c, n in new_subcats],
+        "products": results,
+    }
+
+
+# ── stock-adjust ───────────────────────────────────────────────────────────────
+
+async def stock_adjust(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines:
+        raise CatalogueError('stdin must be {"lines": [{"reference": "...", "qty": 1}], "notes": "..."}')
+    if len(lines) > MAX_BATCH:
+        raise CatalogueError(f"at most {MAX_BATCH} lines at a time")
+    notes = str(body.get("notes") or "").strip()
+    if not notes:
+        raise CatalogueError("notes are required (why the stock comes in, e.g. 'entrada Algarve Candle sem fatura')")
+
+    checked: list[tuple[dict[str, Any], float]] = []
+    seen: set[str] = set()
+    for n, ln in enumerate(lines, 1):
+        ref = str((ln or {}).get("reference") or "").strip()
+        try:
+            qty = float(str((ln or {}).get("qty")).replace(",", "."))
+        except ValueError:
+            raise CatalogueError(f"line {n} ({ref}): qty must be a number") from None
+        if not ref:
+            raise CatalogueError(f"line {n}: reference is required")
+        if qty <= 0 or qty != int(qty):
+            raise CatalogueError(f"line {n} ({ref}): qty must be a whole number > 0 (only stock entries)")
+        if ref.upper() in seen:
+            raise CatalogueError(f"reference {ref} appears twice")
+        seen.add(ref.upper())
+        p = await find_by_reference(m, cid, ref)
+        if not p:
+            raise CatalogueError(f"line {n}: reference {ref} does not exist in Moloni")
+        if int(p.get("has_stock") or 0) != 1:
+            raise CatalogueError(f"line {n}: {ref} does not track stock")
+        checked.append((p, qty))
+
+    when = datetime.now(LISBON).strftime("%Y-%m-%d %H:%M:%S")
+    out: list[dict[str, Any]] = []
+    for p, qty in checked:
+        before = float(p.get("stock") or 0)
+        row = {"reference": p["reference"], "name": p.get("name", ""), "qty": qty, "stock_before": before}
+        if dry_run:
+            row["stock_after"] = before + qty
+        else:
+            res = await m.post("productStocks/insert", {
+                "company_id": cid, "product_id": int(p["product_id"]), "movement_date": when,
+                "qty": qty, "notes": notes,
+            })
+            if not (isinstance(res, dict) and res.get("valid")):
+                row["error"] = f"Moloni refused: {_moloni_error_detail(res)}"
+            after = await m.post("products/getOne", {"company_id": cid, "product_id": int(p["product_id"])})
+            row["stock_after"] = float(after.get("stock") or 0) if isinstance(after, dict) else None
+        out.append(row)
+    return {"dry_run": dry_run, "date": when, "notes": notes, "lines": out}
+
+
+# ── draft-edit / draft-delete ──────────────────────────────────────────────────
+
+async def _draft(m: MoloniClient, cid: int, document_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"\d+", document_id or ""):
+        raise CatalogueError("document id must be a number")
+    doc = await m.post("supplierInvoices/getOne", {"company_id": cid, "document_id": int(document_id)})
+    if not isinstance(doc, dict) or not doc.get("document_id"):
+        raise CatalogueError(f"supplier invoice {document_id} not found")
+    if int(doc.get("status") or 0) != 0:
+        raise CatalogueError(f"supplier invoice {document_id} is closed: only drafts can be changed or deleted")
+    return doc
+
+
+def _draft_out(doc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "document_id": int(doc["document_id"]),
+        "supplier": (doc.get("entity_name") or (doc.get("supplier") or {}).get("name") or ""),
+        "supplier_id": int(doc.get("supplier_id") or 0),
+        "your_reference": doc.get("your_reference", ""),
+        "date": str(doc.get("date", ""))[:10],
+        "net_value": doc.get("net_value"),
+        "notes": doc.get("notes", ""),
+        "lines": [
+            {"product_id": int(p["product_id"]), "reference": p.get("reference", ""), "name": p.get("name", ""),
+             "qty": p.get("qty"), "price": p.get("price"), "discount": p.get("discount")}
+            for p in doc.get("products") or []
+        ],
+    }
+
+
+async def draft_edit(m: MoloniClient, cid: int, document_id: str, body: dict[str, Any], *,
+                     dry_run: bool) -> dict[str, Any]:
+    doc = await _draft(m, cid, document_id)
+    header = body.get("header") or {}
+    lines = body.get("lines") or []
+    remove = body.get("remove_lines") or []
+    if not (header or lines or remove):
+        raise CatalogueError('stdin must have "header": {...}, "lines": [{"product_id", ...}] and/or '
+                             '"remove_lines": [product_id, ...]')
+    bad = set(header) - DRAFT_HEADER_FIELDS
+    if bad:
+        raise CatalogueError(f"header fields not allowed: {sorted(bad)} (allowed: {sorted(DRAFT_HEADER_FIELDS)})")
+    if "supplier_id" in header:
+        s = await m.post("suppliers/getOne", {"company_id": cid, "supplier_id": int(header["supplier_id"])})
+        if not isinstance(s, dict) or not s.get("supplier_id"):
+            raise CatalogueError(f"supplier {header['supplier_id']} does not exist")
+    pids = {int(p["product_id"]) for p in doc.get("products") or []}
+    overrides: dict[int, dict[str, Any]] = {}
+    for ln in lines:
+        pid = int((ln or {}).get("product_id") or 0)
+        if pid not in pids:
+            raise CatalogueError(f"product_id {pid} is not a line of this draft")
+        extra = set(ln) - DRAFT_LINE_FIELDS - {"product_id"}
+        if extra:
+            raise CatalogueError(f"line fields not allowed: {sorted(extra)} (allowed: {sorted(DRAFT_LINE_FIELDS)})")
+        overrides[pid] = {k: v for k, v in ln.items() if k != "product_id"}
+    drop = {int(x) for x in remove}
+    if drop - pids:
+        raise CatalogueError(f"remove_lines not in this draft: {sorted(drop - pids)}")
+    if drop and drop == pids:
+        raise CatalogueError("that would remove every line: use draft-delete instead")
+
+    new_doc = {**doc, "products": [p for p in doc["products"] if int(p["product_id"]) not in drop]}
+    update = build_supplier_invoice_update(new_doc, header=header, line_overrides=overrides)
+    update["status"] = 0  # never closes the document
+    before = _draft_out(doc)
+    if dry_run:
+        return {"dry_run": True, "before": before, "header_changes": header, "line_changes": overrides,
+                "remove_lines": sorted(drop)}
+    res = await m.post("supplierInvoices/update", update)
+    if not (isinstance(res, dict) and res.get("valid")):
+        raise CatalogueError(f"Moloni refused the update: {_moloni_error_detail(res)}")
+    after = await m.post("supplierInvoices/getOne", {"company_id": cid, "document_id": int(document_id)})
+    return {"dry_run": False, "before": before, "after": _draft_out(after)}
+
+
+async def draft_delete(m: MoloniClient, cid: int, document_id: str, *, dry_run: bool) -> dict[str, Any]:
+    doc = await _draft(m, cid, document_id)
+    summary = _draft_out(doc)
+    if dry_run:
+        return {"dry_run": True, "would_delete": summary,
+                "note": "products created for this draft stay in the catalogue"}
+    res = await m.post("supplierInvoices/delete", {"company_id": cid, "document_id": int(document_id)})
+    if not (isinstance(res, dict) and res.get("valid")):
+        raise CatalogueError(f"Moloni refused the delete: {_moloni_error_detail(res)}")
+    return {"dry_run": False, "deleted": summary,
+            "note": "products created for this draft stay in the catalogue"}

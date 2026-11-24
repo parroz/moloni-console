@@ -9,6 +9,7 @@ import time
 from app.config import get_settings
 from app.hava.bot import Bot
 from app.hava.config import get_hava_settings
+from app.hava.customers import DailySync
 from app.hava.pipeline import Pipeline
 from app.hava.sales import DailyReport
 from app.hava.store import Store
@@ -65,7 +66,8 @@ async def main() -> None:
     try:
         if not hs.hava_telegram_poll:
             log.info("Telegram polling off (Hava runs on the Mac); sending only the daily report.")
-            await asyncio.gather(daily.run(), heartbeat(hs.data_path / "heartbeat"))
+            customers = DailySync(hs.data_path / "customers.db", moloni, settings.moloni_company_id)
+            await asyncio.gather(daily.run(), customers.run(), heartbeat(hs.data_path / "heartbeat"))
             return
         pipeline.resume_after_restart()
         await asyncio.gather(

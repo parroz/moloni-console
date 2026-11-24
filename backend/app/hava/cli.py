@@ -31,6 +31,23 @@ Sales and catalogue (read-only):
     sold <from> <to> [filter]         products sold in a date range (max 31 days)
     stock                             whole catalogue: products in stock and negative
     moloni <endpoint>                 stdin JSON body; read-only endpoints only
+Customers (customers.db, built from Moloni; contacts only in `customer`):
+    customers [text]                  search by name, phone or NIF
+    customer <id>                     file: contacts, spend, visits, preferences, last purchases
+    customer-note <id>                stdin {"note": "...", "birthday": "DD/MM"} (a write)
+    customer-consent <id>             stdin {"consent": true} (a write)
+    customer-contacted <id>           stdin {"date": "YYYY-MM-DD", "canal": "whatsapp", "nota": "..."} (a write)
+    customer-trends [from] [to]       brands/categories growth, seasonality, new vs repeat, lapsed
+    customer-suggestions [date]       who to contact that day and why (consent only)
+    customers-sync [full|reclassify]  refresh from Moloni (runs daily by itself)
+Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run first shows the plan):
+    create-product [--dry-run]        stdin one product or a list: {reference, name, category_id,
+                                      subcategory_name, pvp_with_vat, tax: "23%", has_stock: true}
+                                      price = round(PVP/1.23, 4); refuses existing references
+    stock-adjust [--dry-run]          stdin {"lines": [{"reference", "qty"}], "notes"} → stock entry, before/after
+    draft-edit <doc_id> [--dry-run]   stdin {"header": {...}, "lines": [{"product_id", "qty"|"price"|...}],
+                                      "remove_lines": [product_id]} → only supplier-invoice drafts
+    draft-delete <doc_id> [--dry-run] delete a supplier-invoice draft (never a closed one)
 
 PDF paths are inside the container: uploads land in /app/hava-data/inbox/.
 """
@@ -55,6 +72,8 @@ from app.agent.runner import _extract_json_object
 from app.agent.schema import ExtractedInvoice
 from app.config import get_settings
 from app.hava import onboarding as onb
+from app.hava import catalogue as catl
+from app.hava import customers as cust
 from app.hava.config import get_hava_settings
 from app.hava.detect import known_suppliers, pdf_plain_text, vat_in_text
 from app.hava.doubts import Corrections, _apply, find_doubts
@@ -487,6 +506,123 @@ class Tools:
             "negative": sorted((p for p in tracked if p["stock"] < 0), key=lambda p: (p["stock"], p["reference"])),
         }
 
+    # ── customers ─────────────────────────────────────────────────────────────
+
+    def _cdb(self):
+        return cust.connect(self.hs.data_path / "customers.db")
+
+    def _cid(self, customer_id: str) -> int:
+        if not customer_id.isdigit():
+            raise CliError("customer id must be a number (use `customers <text>` to find it)")
+        return int(customer_id)
+
+    def _cust_call(self, fn, *args):
+        db = self._cdb()
+        try:
+            return fn(db, *args)
+        except (KeyError, ValueError) as e:
+            raise CliError(str(e).strip("'\"")) from e
+        finally:
+            db.close()
+
+    async def customers(self, *text: str) -> Any:
+        return self._cust_call(cust.search, " ".join(text))
+
+    async def customer(self, customer_id: str) -> Any:
+        return self._cust_call(cust.profile, self._cid(customer_id))
+
+    async def customer_note(self, customer_id: str) -> Any:
+        body = _stdin_json()
+        note, birthday = str(body.get("note") or "").strip(), str(body.get("birthday") or "").strip() or None
+        if not note and not birthday:
+            raise CliError('stdin must be {"note": "..."} and/or {"birthday": "DD/MM"}')
+        return self._cust_call(cust.add_note, self._cid(customer_id), note, birthday)
+
+    async def customer_consent(self, customer_id: str) -> Any:
+        body = _stdin_json()
+        if not isinstance(body.get("consent"), bool):
+            raise CliError('stdin must be {"consent": true} or {"consent": false}')
+        return self._cust_call(cust.set_consent, self._cid(customer_id), body["consent"])
+
+    async def customer_contacted(self, customer_id: str) -> Any:
+        body = _stdin_json()
+        return self._cust_call(
+            cust.add_contact, self._cid(customer_id), str(body.get("date") or ""),
+            str(body.get("canal") or body.get("channel") or ""), str(body.get("nota") or body.get("note") or ""),
+        )
+
+    async def customer_trends(self, start: str = "", end: str = "") -> Any:
+        today = self._today()
+        d1 = date.fromisoformat(end) if end else today
+        d0 = date.fromisoformat(start) if start else d1 - timedelta(days=89)
+        if d0 > d1:
+            raise CliError("from must be <= to")
+        return self._cust_call(cust.trends, d0, d1)
+
+    async def customer_suggestions(self, day: str = "") -> Any:
+        d = date.fromisoformat(day) if day else self._today()
+        db = self._cdb()
+        try:
+            arrivals = await cust.recent_arrivals(self.moloni, self.company_id, db, d - timedelta(days=7))
+            return {"date": d.isoformat(), "arrivals": arrivals, "suggestions": cust.suggestions(db, d, arrivals)}
+        finally:
+            db.close()
+
+    async def customers_sync(self, mode: str = "") -> Any:
+        db = self._cdb()
+        try:
+            sync = cust.Sync(db, self.moloni, self.company_id)
+            if mode == "reclassify":
+                return {"lines": sync.reclassify()}
+            return await sync.run(full=mode == "full")
+        finally:
+            db.close()
+
+    # ── Moloni writes outside invoices ────────────────────────────────────────
+
+    @staticmethod
+    def _dry(flags: tuple[str, ...]) -> tuple[bool, list[str]]:
+        rest = [f for f in flags if f != "--dry-run"]
+        if any(f.startswith("--") for f in rest):
+            raise CliError(f"unknown option {next(f for f in rest if f.startswith('--'))}")
+        return len(rest) != len(flags), rest
+
+    async def _catl(self, coro) -> Any:
+        try:
+            return await coro
+        except catl.CatalogueError as e:
+            raise CliError(str(e)) from e
+
+    async def create_product(self, *flags: str) -> Any:
+        dry, rest = self._dry(flags)
+        if rest:
+            raise CliError("usage: create-product [--dry-run] (products as JSON on stdin)")
+        raw = sys.stdin.read().strip()
+        try:
+            body = json.loads(raw) if raw else []
+        except json.JSONDecodeError as e:
+            raise CliError(f"stdin is not valid JSON: {e}") from e
+        items = body.get("products", [body]) if isinstance(body, dict) else body
+        return await self._catl(catl.create_products(self.moloni, self.company_id, items, dry_run=dry))
+
+    async def stock_adjust(self, *flags: str) -> Any:
+        dry, rest = self._dry(flags)
+        if rest:
+            raise CliError("usage: stock-adjust [--dry-run] (lines as JSON on stdin)")
+        return await self._catl(catl.stock_adjust(self.moloni, self.company_id, _stdin_json(), dry_run=dry))
+
+    async def draft_edit(self, *args: str) -> Any:
+        dry, rest = self._dry(args)
+        if len(rest) != 1:
+            raise CliError("usage: draft-edit <document_id> [--dry-run] (changes as JSON on stdin)")
+        return await self._catl(catl.draft_edit(self.moloni, self.company_id, rest[0], _stdin_json(), dry_run=dry))
+
+    async def draft_delete(self, *args: str) -> Any:
+        dry, rest = self._dry(args)
+        if len(rest) != 1:
+            raise CliError("usage: draft-delete <document_id> [--dry-run]")
+        return await self._catl(catl.draft_delete(self.moloni, self.company_id, rest[0], dry_run=dry))
+
     async def moloni_read(self, endpoint: str) -> Any:
         if not _READ_ENDPOINT.match(endpoint):
             raise CliError("only read endpoints (…/get*, …/count*) are allowed")
@@ -513,6 +649,18 @@ COMMANDS = {
     "sold": "sold",
     "stock": "stock",
     "moloni": "moloni_read",
+    "customers": "customers",
+    "customer": "customer",
+    "customer-note": "customer_note",
+    "customer-consent": "customer_consent",
+    "customer-contacted": "customer_contacted",
+    "customer-trends": "customer_trends",
+    "customer-suggestions": "customer_suggestions",
+    "customers-sync": "customers_sync",
+    "create-product": "create_product",
+    "stock-adjust": "stock_adjust",
+    "draft-edit": "draft_edit",
+    "draft-delete": "draft_delete",
 }
 
 
