@@ -198,28 +198,28 @@ async def create_products(m: MoloniClient, cid: int, items: list[Any], *, dry_ru
 
 # ── stock-adjust ───────────────────────────────────────────────────────────────
 
-async def stock_adjust(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    lines = body.get("lines")
+EXIT_TYPES = {"saida_inventario": "Saída de inventário", "nota_quebra": "Nota de quebra"}
+
+
+async def _check_lines(m: MoloniClient, cid: int, lines: Any, what: str) -> list[tuple[dict[str, Any], float]]:
+    """Every line checked before any write: reference exists, tracks stock, whole qty > 0, no repeats."""
     if not isinstance(lines, list) or not lines:
-        raise CatalogueError('stdin must be {"lines": [{"reference": "...", "qty": 1}], "notes": "..."}')
+        raise CatalogueError('"lines" must be a list like [{"reference": "...", "qty": 1}]')
     if len(lines) > MAX_BATCH:
         raise CatalogueError(f"at most {MAX_BATCH} lines at a time")
-    notes = str(body.get("notes") or "").strip()
-    if not notes:
-        raise CatalogueError("notes are required (why the stock comes in, e.g. 'entrada Algarve Candle sem fatura')")
-
     checked: list[tuple[dict[str, Any], float]] = []
     seen: set[str] = set()
     for n, ln in enumerate(lines, 1):
-        ref = str((ln or {}).get("reference") or "").strip()
-        try:
-            qty = float(str((ln or {}).get("qty")).replace(",", "."))
-        except ValueError:
-            raise CatalogueError(f"line {n} ({ref}): qty must be a number") from None
+        ln = ln if isinstance(ln, dict) else {}
+        ref = str(ln.get("reference") or "").strip()
         if not ref:
             raise CatalogueError(f"line {n}: reference is required")
+        try:
+            qty = float(str(ln.get("qty")).replace(",", "."))
+        except ValueError:
+            raise CatalogueError(f"line {n} ({ref}): qty must be a number") from None
         if qty <= 0 or qty != int(qty):
-            raise CatalogueError(f"line {n} ({ref}): qty must be a whole number > 0 (only stock entries)")
+            raise CatalogueError(f"line {n} ({ref}): qty must be a whole number > 0 ({what})")
         if ref.upper() in seen:
             raise CatalogueError(f"reference {ref} appears twice")
         seen.add(ref.upper())
@@ -229,25 +229,85 @@ async def stock_adjust(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_r
         if int(p.get("has_stock") or 0) != 1:
             raise CatalogueError(f"line {n}: {ref} does not track stock")
         checked.append((p, qty))
+    return checked
 
+
+async def _move(m: MoloniClient, cid: int, checked: list[tuple[dict[str, Any], float]], sign: int,
+                notes: str, *, dry_run: bool) -> tuple[str, list[dict[str, Any]]]:
     when = datetime.now(LISBON).strftime("%Y-%m-%d %H:%M:%S")
     out: list[dict[str, Any]] = []
     for p, qty in checked:
         before = float(p.get("stock") or 0)
-        row = {"reference": p["reference"], "name": p.get("name", ""), "qty": qty, "stock_before": before}
+        row: dict[str, Any] = {"reference": p["reference"], "name": p.get("name", ""), "qty": qty,
+                               "stock_before": before}
         if dry_run:
-            row["stock_after"] = before + qty
+            row["stock_after"] = before + sign * qty
         else:
             res = await m.post("productStocks/insert", {
                 "company_id": cid, "product_id": int(p["product_id"]), "movement_date": when,
-                "qty": qty, "notes": notes,
+                "qty": sign * qty, "notes": notes,
             })
-            if not (isinstance(res, dict) and res.get("valid")):
+            if isinstance(res, dict) and res.get("valid"):
+                row["movement_id"] = res.get("product_stock_id")
+            else:
                 row["error"] = f"Moloni refused: {_moloni_error_detail(res)}"
             after = await m.post("products/getOne", {"company_id": cid, "product_id": int(p["product_id"])})
             row["stock_after"] = float(after.get("stock") or 0) if isinstance(after, dict) else None
         out.append(row)
+    return when, out
+
+
+async def stock_adjust(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    notes = str(body.get("notes") or "").strip()
+    if not notes:
+        raise CatalogueError("notes are required (why the stock comes in, e.g. 'entrada Algarve Candle sem fatura')")
+    checked = await _check_lines(m, cid, body.get("lines"), "only stock entries")
+    when, out = await _move(m, cid, checked, +1, notes, dry_run=dry_run)
     return {"dry_run": dry_run, "date": when, "notes": notes, "lines": out}
+
+
+async def stock_exit(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    """Stock out. The Moloni API has no "Saída de Inventário" / "Nota de Quebra" documents, so this is
+    a manual stock movement with negative qty (how Moloni itself stores exits), and the type is written
+    at the start of its notes. There is no document number: each line returns its movement_id."""
+    kind = str(body.get("type") or "").strip()
+    if kind not in EXIT_TYPES:
+        raise CatalogueError(f'type must be one of {sorted(EXIT_TYPES)}')
+    notes = str(body.get("notes") or "").strip()
+    if not notes:
+        raise CatalogueError("notes are required (why the stock goes out)")
+    allow_negative = body.get("allow_negative", False)
+    if not isinstance(allow_negative, bool):
+        raise CatalogueError("allow_negative must be true or false")
+    checked = await _check_lines(m, cid, body.get("lines"), "what goes out")
+    short = [f"{p['reference']} (stock {float(p.get('stock') or 0):g}, sai {q:g})"
+             for p, q in checked if float(p.get("stock") or 0) - q < 0]
+    if short and not allow_negative:
+        raise CatalogueError("stock would go below 0 for: " + ", ".join(short)
+                             + ' — nothing written; send "allow_negative": true to force')
+    full_notes = f"{EXIT_TYPES[kind]}: {notes}"
+    when, out = await _move(m, cid, checked, -1, full_notes, dry_run=dry_run)
+    for row in out:
+        if row.get("stock_after") is not None and row["stock_after"] < 0:
+            row["warning"] = "stock below 0"
+    return {"dry_run": dry_run, "type": kind, "date": when, "notes": full_notes, "lines": out,
+            "document": "none: the Moloni API has no inventory-exit/breakage documents; see movement_id per line"}
+
+
+async def stock_get(m: MoloniClient, cid: int, body: dict[str, Any]) -> dict[str, Any]:
+    refs = body.get("references")
+    if not isinstance(refs, list) or not refs or not all(isinstance(r, str) and r.strip() for r in refs):
+        raise CatalogueError('stdin must be {"references": ["AL06", ...]}')
+    if len(refs) > MAX_BATCH:
+        raise CatalogueError(f"at most {MAX_BATCH} references at a time")
+    found, missing = [], []
+    for r in dict.fromkeys(x.strip() for x in refs):
+        p = await find_by_reference(m, cid, r)
+        if p:
+            found.append(_product_out(p))
+        else:
+            missing.append(r)
+    return {"products": found, "missing": missing}
 
 
 # ── draft-edit / draft-delete ──────────────────────────────────────────────────

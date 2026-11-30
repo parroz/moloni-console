@@ -45,6 +45,9 @@ Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run
                                       subcategory_name, pvp_with_vat, tax: "23%", has_stock: true}
                                       price = round(PVP/1.23, 4); refuses existing references
     stock-adjust [--dry-run]          stdin {"lines": [{"reference", "qty"}], "notes"} → stock entry, before/after
+    stock-exit [--dry-run]            stdin {"type": "saida_inventario"|"nota_quebra", "lines": [...], "notes",
+                                      "allow_negative": false} → stock out, before/after
+    stock-get                         stdin {"references": [...]} → stock and PVP (read-only)
     draft-edit <doc_id> [--dry-run]   stdin {"header": {...}, "lines": [{"product_id", "qty"|"price"|...}],
                                       "remove_lines": [product_id]} → only supplier-invoice drafts
     draft-delete <doc_id> [--dry-run] delete a supplier-invoice draft (never a closed one)
@@ -611,6 +614,15 @@ class Tools:
             raise CliError("usage: stock-adjust [--dry-run] (lines as JSON on stdin)")
         return await self._catl(catl.stock_adjust(self.moloni, self.company_id, _stdin_json(), dry_run=dry))
 
+    async def stock_exit(self, *flags: str) -> Any:
+        dry, rest = self._dry(flags)
+        if rest:
+            raise CliError("usage: stock-exit [--dry-run] (type, lines and notes as JSON on stdin)")
+        return await self._catl(catl.stock_exit(self.moloni, self.company_id, _stdin_json(), dry_run=dry))
+
+    async def stock_get(self) -> Any:
+        return await self._catl(catl.stock_get(self.moloni, self.company_id, _stdin_json()))
+
     async def draft_edit(self, *args: str) -> Any:
         dry, rest = self._dry(args)
         if len(rest) != 1:
@@ -659,6 +671,8 @@ COMMANDS = {
     "customers-sync": "customers_sync",
     "create-product": "create_product",
     "stock-adjust": "stock_adjust",
+    "stock-exit": "stock_exit",
+    "stock-get": "stock_get",
     "draft-edit": "draft_edit",
     "draft-delete": "draft_delete",
 }
