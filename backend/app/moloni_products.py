@@ -96,20 +96,19 @@ def build_product_update_body(company_id: int, full: dict[str, Any], patch: dict
     return body
 
 
-def build_enable_stock_body(company_id: int, full: dict[str, Any]) -> dict[str, Any]:
-    """products/update body that turns stock tracking on (has_stock = 1) and repeats every other
-    field from products/getOne. On getOne a tax's `value` is the euro amount, so the rate is taken
-    from tax.value. Moloni needs at_product_category on a stock-tracked product: an empty one becomes
-    "M" (mercadorias), like the rest of the catalogue. Tested 2026-12-02 on ESS-KING-COMBO-XS:
-    getOne before/after differed only in has_stock and at_product_category."""
+def build_product_resend_body(company_id: int, full: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    """products/update body that repeats every field of products/getOne, with `overrides` on top.
+    On getOne a tax's `value` is the euro amount, so the rate is taken from tax.value. Tested
+    2026-12-02 on ESS-KING-COMBO-XS: getOne before/after differed only in the overridden fields."""
     p = full
-    return {
+    body = {
         "company_id": company_id, "product_id": int(p["product_id"]), "category_id": int(p["category_id"]),
         "type": int(p.get("type") or 1), "name": p["name"], "summary": p.get("summary") or "",
         "reference": p["reference"], "ean": p.get("ean") or "", "price": float(p["price"]),
-        "unit_id": int(p["unit_id"]), "has_stock": 1, "stock": float(p.get("stock") or 0),
+        "unit_id": int(p["unit_id"]), "has_stock": int(p.get("has_stock") or 0),
+        "stock": float(p.get("stock") or 0),
         "minimum_stock": float(p.get("minimum_stock") or 0), "pos_favorite": int(p.get("pos_favorite") or 0),
-        "at_product_category": p.get("at_product_category") or "M",
+        "at_product_category": p.get("at_product_category") or "",
         "exemption_reason": p.get("exemption_reason") or "", "notes": p.get("notes") or "",
         "taxes": [{"tax_id": int(t["tax_id"]), "value": float((t.get("tax") or {}).get("value") or 0),
                    "order": int(t.get("order") or 1), "cumulative": int(t.get("cumulative") or 0)}
@@ -121,6 +120,21 @@ def build_enable_stock_body(company_id: int, full: dict[str, Any]) -> dict[str, 
         "properties": [{"property_id": int(x["property_id"]), "value": str(x.get("value", ""))}
                        for x in p.get("properties") or []],
     }
+    body.update(overrides)
+    return body
+
+
+def build_enable_stock_body(company_id: int, full: dict[str, Any]) -> dict[str, Any]:
+    """Turn stock tracking on (has_stock = 1). Moloni needs at_product_category on a stock-tracked
+    product: an empty one becomes "M" (mercadorias), like the rest of the catalogue."""
+    return build_product_resend_body(company_id, full, has_stock=1,
+                                     at_product_category=full.get("at_product_category") or "M")
+
+
+def product_vat_rate(full: dict[str, Any]) -> float:
+    """Sum of the product's IVA rates (saft_type 1) from getOne; 0 for an exempt product."""
+    return sum(float((t.get("tax") or {}).get("value") or 0) for t in full.get("taxes") or []
+               if _tax_row_saft_type(t) == 1)
 
 
 def pvp_from_pv(pv: float, tax_rate_percent: float) -> float:

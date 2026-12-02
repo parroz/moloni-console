@@ -10,6 +10,7 @@ All checks happen before the first write, so a bad line refuses the whole batch.
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -18,7 +19,7 @@ from app.agent.applier import MAX_REFERENCE_LEN, _build_product_insert_body, _mo
 from app.moloni_categories import fetch_categories_level
 from app.moloni_client import MoloniClient
 from app.moloni_invoices import build_supplier_invoice_update
-from app.moloni_products import build_enable_stock_body
+from app.moloni_products import build_enable_stock_body, build_product_resend_body, product_vat_rate
 
 LISBON = ZoneInfo("Europe/Lisbon")
 UNIT_ID = 2104808  # "Unidade", used by the whole catalogue
@@ -30,8 +31,51 @@ DRAFT_HEADER_FIELDS = {"date", "expiration_date", "supplier_id", "your_reference
 DRAFT_LINE_FIELDS = {"qty", "price", "discount", "name", "summary"}
 
 
+# Not merchandise: top categories and generic till references that must never track stock.
+NON_MERCH_CATEGORIES = {"alojamento", "portes", "vale", "carro", "#-1"}
+GENERIC_REFS = {"roupa/acessorios", "acessorios", "roupa"}
+PRODUCT_TYPES = {1: "produto", 2: "serviço", 3: "outro"}
+
+
 class CatalogueError(Exception):
     pass
+
+
+def fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", str(text).strip().lower()) if not unicodedata.combining(c))
+
+
+class Categories:
+    """Category paths, read once per category id."""
+
+    def __init__(self, m: MoloniClient, cid: int):
+        self.m, self.cid, self._c = m, cid, {}
+
+    async def get(self, cat_id: int) -> dict[str, Any]:
+        if cat_id not in self._c:
+            c = await self.m.post("productCategories/getOne", {"company_id": self.cid, "category_id": cat_id})
+            self._c[cat_id] = c if isinstance(c, dict) and c.get("category_id") else {}
+        return self._c[cat_id]
+
+    async def path(self, cat_id: int) -> list[str]:
+        names: list[str] = []
+        while cat_id and len(names) < 10:
+            c = await self.get(cat_id)
+            names.insert(0, str(c.get("name") or f"#{cat_id}"))
+            cat_id = int(c.get("parent_id") or 0)
+        return names
+
+    async def kind(self, p: dict[str, Any]) -> tuple[str, str]:
+        """(kind, why): "mercadoria", or "serviço"/"não mercadoria" with the reason."""
+        t = int(p.get("type") or 1)
+        if t == 2 or (p.get("at_product_category") or "") in ("S", "T"):
+            return "serviço", f"tipo {PRODUCT_TYPES.get(t, t)}, at_product_category {p.get('at_product_category')!r}"
+        if fold(p.get("reference", "")) in GENERIC_REFS:
+            return "não mercadoria", "referência genérica de caixa"
+        top = (await self.path(int(p.get("category_id") or 0)) or [""])[0]
+        if fold(top) in NON_MERCH_CATEGORIES:
+            return "não mercadoria", f"categoria {top}"
+        return "mercadoria", ""
 
 
 def _tax_rate(raw: Any) -> float:
@@ -321,6 +365,7 @@ async def stock_tracking(m: MoloniClient, cid: int, body: dict[str, Any], *, dry
     if len(lines) > MAX_BATCH:
         raise CatalogueError(f"at most {MAX_BATCH} lines at a time")
     notes = str(body.get("notes") or "").strip()
+    cats = Categories(m, cid)
     plan: list[tuple[dict[str, Any], int | None]] = []
     seen: set[str] = set()
     for n, ln in enumerate(lines, 1):
@@ -344,6 +389,9 @@ async def stock_tracking(m: MoloniClient, cid: int, body: dict[str, Any], *, dry
         if not p:
             raise CatalogueError(f"line {n}: reference {ref} does not exist in Moloni")
         stock = float(p.get("stock") or 0)
+        kind, why = await cats.kind(p)
+        if kind != "mercadoria":
+            raise CatalogueError(f"{p['reference']} is not merchandise ({kind}: {why}): it never tracks stock")
         if int(p.get("has_stock") or 0) == 1 and qty is not None and qty != stock:
             raise CatalogueError(f"{p['reference']} already tracks stock (stock {stock:g}): "
                                  "use stock-adjust / stock-exit to change it")
@@ -400,6 +448,183 @@ async def stock_tracking(m: MoloniClient, cid: int, body: dict[str, Any], *, dry
     return {"dry_run": dry_run, "date": when, "notes": notes or None, "lines": out,
             ("would_enable" if dry_run else "enabled"): sum(1 for r in out if not r["has_stock_before"] and r.get("has_stock_after")
                            and "error" not in r)}
+
+
+# ── product-update ─────────────────────────────────────────────────────────────
+
+PRODUCT_UPDATE_FIELDS = {"reference", "pvp_with_vat", "name", "summary", "ean", "category_id", "subcategory_name"}
+
+
+async def _ean_owner(m: MoloniClient, cid: int, ean: str) -> list[dict[str, Any]]:
+    hits = await m.post("products/getByEAN", {"company_id": cid, "ean": ean})
+    return [h for h in hits if str(h.get("ean", "")).strip() == ean] if isinstance(hits, list) else []
+
+
+async def product_update(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    """Change PVP, name, summary, EAN or category of existing products; every other field is resent
+    as it is. The whole list is checked before the first write."""
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines:
+        raise CatalogueError('"lines" must be a list like [{"reference": "...", "pvp_with_vat": 265}]')
+    if len(lines) > MAX_BATCH:
+        raise CatalogueError(f"at most {MAX_BATCH} lines at a time")
+    notes = str(body.get("notes") or "").strip()
+    if not notes:
+        raise CatalogueError("notes are required (why the product changes)")
+    cats = Categories(m, cid)
+    seen_refs: set[str] = set()
+    seen_eans: dict[str, str] = {}
+    plans: list[dict[str, Any]] = []
+    new_subcats: dict[tuple[int, str], str] = {}  # (parent id, name) → parent path
+    for n, ln in enumerate(lines, 1):
+        if not isinstance(ln, dict):
+            raise CatalogueError(f"line {n}: must be an object")
+        unknown = set(ln) - PRODUCT_UPDATE_FIELDS
+        if unknown:
+            raise CatalogueError(f"line {n}: unknown field(s) {sorted(unknown)}; allowed: "
+                                 "pvp_with_vat, name, summary, ean, category_id, subcategory_name")
+        ref = str(ln.get("reference") or "").strip()
+        if not ref:
+            raise CatalogueError(f"line {n}: reference is required")
+        if ref.upper() in seen_refs:
+            raise CatalogueError(f"reference {ref} appears twice")
+        seen_refs.add(ref.upper())
+        if len(ln) == 1:
+            raise CatalogueError(f"line {n} ({ref}): nothing to change")
+        if "category_id" in ln and "subcategory_name" in ln:
+            raise CatalogueError(f"line {n} ({ref}): give category_id or subcategory_name, not both")
+        hit = await find_by_reference(m, cid, ref)
+        if not hit:
+            raise CatalogueError(f"line {n}: reference {ref} does not exist in Moloni")
+        full = await _get_one(m, cid, int(hit["product_id"]))
+        ref = full["reference"]
+        rate = product_vat_rate(full)
+        cur_pvp = round(float(full.get("price") or 0) * (1 + rate / 100), 2)
+        new: dict[str, Any] = {}
+        plan: dict[str, Any] = {"full": full, "reference": ref, "name": full.get("name", ""), "changes": {}}
+        if "pvp_with_vat" in ln:
+            try:
+                pvp = round(float(str(ln["pvp_with_vat"]).replace(",", ".")), 2)
+            except ValueError:
+                raise CatalogueError(f"line {n} ({ref}): pvp_with_vat must be a number") from None
+            if pvp <= 0:
+                raise CatalogueError(f"line {n} ({ref}): pvp_with_vat must be > 0")
+            price = round(pvp / (1 + rate / 100), 4)
+            plan["pvp_check"] = round(price * (1 + rate / 100), 2)
+            plan["vat_rate"] = rate
+            if pvp != cur_pvp:
+                new["price"] = price
+                plan["changes"]["pvp_with_vat"] = {"before": cur_pvp, "after": pvp}
+                plan["changes"]["price_no_vat"] = {"before": float(full.get("price") or 0), "after": price}
+        for f in ("name", "summary"):
+            if f in ln:
+                v = str(ln[f] if ln[f] is not None else "").strip()
+                if f == "name" and not v:
+                    raise CatalogueError(f"line {n} ({ref}): name can't be empty")
+                if v != (full.get(f) or ""):
+                    new[f] = v
+                    plan["changes"][f] = {"before": full.get(f) or "", "after": v}
+        if "ean" in ln:
+            ean = str(ln["ean"] if ln["ean"] is not None else "").strip()
+            if ean and not ean.isdigit():
+                raise CatalogueError(f"line {n} ({ref}): ean must be digits only (or \"\" to clear it)")
+            if ean:
+                if ean in seen_eans:
+                    raise CatalogueError(f"EAN {ean} appears twice ({seen_eans[ean]} and {ref})")
+                seen_eans[ean] = ref
+                others = [h for h in await _ean_owner(m, cid, ean) if int(h["product_id"]) != int(full["product_id"])]
+                if others:
+                    raise CatalogueError(f"line {n} ({ref}): EAN {ean} is already used by "
+                                         + ", ".join(str(o.get("reference")) for o in others))
+            if ean != (full.get("ean") or ""):
+                new["ean"] = ean
+                plan["changes"]["ean"] = {"before": full.get("ean") or "", "after": ean}
+        cur_cat = int(full.get("category_id") or 0)
+        cur_path = " / ".join(await cats.path(cur_cat))
+        if "category_id" in ln:
+            try:
+                cat = int(ln["category_id"])
+            except (TypeError, ValueError):
+                raise CatalogueError(f"line {n} ({ref}): category_id must be a number") from None
+            if not await cats.get(cat):
+                raise CatalogueError(f"line {n} ({ref}): category {cat} does not exist in Moloni")
+            if cat != cur_cat:
+                new["category_id"] = cat
+                plan["changes"]["category"] = {"before": cur_path, "after": " / ".join(await cats.path(cat))}
+        if "subcategory_name" in ln:
+            sub = str(ln["subcategory_name"] or "").strip().upper()
+            if not sub:
+                raise CatalogueError(f"line {n} ({ref}): subcategory_name is empty")
+            c = await cats.get(cur_cat)
+            parent = int(c.get("parent_id") or 0) or cur_cat
+            existing = {str(x.get("name", "")).strip().upper(): int(x["category_id"])
+                        for x in await fetch_categories_level(m, cid, parent) or []}
+            parent_name = " / ".join(await cats.path(parent))
+            if sub in existing:
+                if existing[sub] != cur_cat:
+                    new["category_id"] = existing[sub]
+                    plan["changes"]["category"] = {"before": cur_path, "after": f"{parent_name} / {sub}"}
+            else:
+                new_subcats[(parent, sub)] = parent_name
+                plan["new_subcategory"] = (parent, sub)
+                plan["changes"]["category"] = {"before": cur_path, "after": f"{parent_name} / {sub} (nova)"}
+        plan["new"] = new
+        plans.append(plan)
+
+    def out(pl: dict[str, Any]) -> dict[str, Any]:
+        row = {"reference": pl["reference"], "name": pl["name"], "changes": pl["changes"]}
+        if "pvp_check" in pl:
+            row["pvp_check"] = pl["pvp_check"]
+        if not pl["changes"]:
+            row["unchanged"] = "already as asked"
+        return row
+
+    if dry_run:
+        return {"dry_run": True, "notes": notes, "lines": [out(pl) for pl in plans],
+                "would_create_subcategories": [f"{path} / {n}" for (_, n), path in new_subcats.items()]}
+
+    created_subcats: dict[tuple[int, str], int] = {}
+    for parent, sub in new_subcats:
+        res = await m.post("productCategories/insert", {"company_id": cid, "parent_id": parent, "name": sub,
+                                                       "description": "", "pos_enabled": 1})
+        new_id = int(res.get("category_id", 0)) if isinstance(res, dict) else 0
+        if not new_id:
+            raise CatalogueError(f"Moloni did not create subcategory {sub}: {_moloni_error_detail(res)} — "
+                                 "no product was changed")
+        created_subcats[(parent, sub)] = new_id
+    results = []
+    for pl in plans:
+        row = out(pl)
+        if "new_subcategory" in pl:
+            pl["new"]["category_id"] = created_subcats[pl["new_subcategory"]]
+        if not pl["new"]:
+            results.append(row)
+            continue
+        try:
+            full = await _get_one(m, cid, int(pl["full"]["product_id"]))
+            res = await m.post("products/update", build_product_resend_body(cid, full, **pl["new"]))
+            if not (isinstance(res, dict) and res.get("valid")):
+                raise CatalogueError(f"products/update refused: {_moloni_error_detail(res)}")
+            after = await _get_one(m, cid, int(full["product_id"]))
+            row["updated"] = True
+            expect = set(pl["new"]) | {"category"}
+            fa, fb = _fields(full), _fields(after)
+            other = sorted(k for k in set(fa) | set(fb) if k not in expect and k != "taxes" and fa.get(k) != fb.get(k))
+            if [(t["tax_id"], t["tax"]["value"]) for t in full.get("taxes") or []] != \
+                    [(t["tax_id"], t["tax"]["value"]) for t in after.get("taxes") or []]:
+                other.append("taxes")
+            if other:
+                row["warning"] = f"other fields changed in Moloni: {', '.join(other)}"
+            rate = product_vat_rate(after)
+            row["after"] = {"pvp_with_vat": round(float(after.get("price") or 0) * (1 + rate / 100), 2),
+                            "name": after.get("name"), "summary": after.get("summary"), "ean": after.get("ean"),
+                            "category": " / ".join(await cats.path(int(after.get("category_id") or 0)))}
+        except Exception as e:  # noqa: BLE001 — report per line, keep going
+            row["error"] = str(e)
+        results.append(row)
+    return {"dry_run": False, "notes": notes, "lines": results,
+            "subcategories_created": [f"{new_subcats[k]} / {k[1]}" for k in created_subcats],
+            "updated": sum(1 for r in results if r.get("updated"))}
 
 
 async def stock_get(m: MoloniClient, cid: int, body: dict[str, Any]) -> dict[str, Any]:

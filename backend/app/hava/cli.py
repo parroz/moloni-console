@@ -29,7 +29,7 @@ New supplier:
     add-rules <slug>                  stdin {"rules": [...]} → append team corrections
 Sales and catalogue (read-only):
     sales [YYYY-MM-DD]                day summary (default today, Lisbon)
-    sold <from> <to> [filter]         products sold in a date range (max 31 days)
+    sold <from> <to> [filter]         products sold in a date range (up to 366 days, read in 31-day blocks)
     stock                             whole catalogue: products in stock and negative
     moloni <endpoint>                 stdin JSON body; read-only endpoints only
 Customers (customers.db, built from Moloni; contacts only in `customer`):
@@ -41,7 +41,8 @@ Customers (customers.db, built from Moloni; contacts only in `customer`):
     customer-trends [from] [to]       brands/categories growth, seasonality, new vs repeat, lapsed
     customer-suggestions [date]       who to contact that day and why (consent only)
     customers-sync [full|reclassify]  refresh from Moloni (runs daily by itself)
-Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run first shows the plan):
+Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run first shows the plan).
+Every real (not --dry-run) write is logged in /app/hava-data/writes.jsonl: when, command, input, result.
     create-product [--dry-run]        stdin one product or a list: {reference, name, category_id,
                                       subcategory_name, pvp_with_vat, tax: "23%"}
                                       price = round(PVP/1.23, 4); refuses existing references;
@@ -52,7 +53,14 @@ Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run
     stock-get                         stdin {"references": [...]} → stock and PVP (read-only)
     stock-tracking [--dry-run]        stdin {"lines": [{"reference", "qty"?}], "notes"} → has_stock = 1,
                                       every other field kept; qty sets the starting stock (movement)
-    stock-untracked [text]            products with has_stock = 0 (read-only; hava.sh writes the CSV)
+    stock-untracked [text]            products with has_stock = 0, merchandise apart from services and
+                                      non-merchandise categories (read-only; hava.sh writes the CSV)
+    stock-reconcile <text> [--since YYYY-MM-DD]
+                                      expected stock = closed supplier invoices − sales + credit notes,
+                                      plus generic "roupa/acessorios" sales that mention the brand/model
+                                      (read-only; hava.sh writes the CSVs)
+    product-update [--dry-run]        stdin {"lines": [{"reference", "pvp_with_vat"?, "name"?, "summary"?,
+                                      "ean"?, "category_id"? | "subcategory_name"?}], "notes"} → before/after
     draft-edit <doc_id> [--dry-run]   stdin {"header": {...}, "lines": [{"product_id", "qty"|"price"|...}],
                                       "remove_lines": [product_id]} → only supplier-invoice drafts
     draft-delete <doc_id> [--dry-run] delete a supplier-invoice draft (never a closed one)
@@ -82,6 +90,7 @@ from app.config import get_settings
 from app.hava import onboarding as onb
 from app.hava import catalogue as catl
 from app.hava import customers as cust
+from app.hava import reconcile as rec
 from app.hava.config import get_hava_settings
 from app.hava.detect import known_suppliers, pdf_plain_text, vat_in_text
 from app.hava.doubts import Corrections, _apply, find_doubts
@@ -457,24 +466,29 @@ class Tools:
 
     async def sold(self, start: str, end: str, *filter_parts: str) -> Any:
         d0, d1 = date.fromisoformat(start), date.fromisoformat(end)
-        if d1 < d0 or (d1 - d0).days > 30:
-            raise CliError("range must be 1–31 days, start <= end")
+        if d1 < d0 or (d1 - d0).days > 365:
+            raise CliError("range must be 1–366 days, start <= end")
         needle = " ".join(filter_parts).strip().lower()
         agg: dict[str, dict[str, Any]] = {}
         docs = 0
-        day = d0
-        while day <= d1:
-            for doc_type in SALE_TYPES:
-                rows = await self.moloni.post_all_pages(
-                    f"{doc_type}/getAll", {"company_id": self.company_id, "date": day.isoformat()}
-                )
-                for d in rows or []:
-                    if not str(d.get("date", "")).startswith(day.isoformat()) or int(d.get("status") or 0) != 1:
-                        continue
+
+        async def day_docs(day: date, doc_type: str) -> list[dict[str, Any]]:
+            rows = await self.moloni.post_all_pages(
+                f"{doc_type}/getAll", {"company_id": self.company_id, "date": day.isoformat()}
+            )
+            listed = [d for d in rows or []
+                      if str(d.get("date", "")).startswith(day.isoformat()) and int(d.get("status") or 0) == 1]
+            return list(await asyncio.gather(*(
+                self.moloni.post(f"{doc_type}/getOne", {"company_id": self.company_id, "document_id": d["document_id"]})
+                for d in listed)))
+
+        block0 = d0
+        while block0 <= d1:  # 31-day blocks, the days of a block read in parallel
+            block1 = min(block0 + timedelta(days=30), d1)
+            days = [block0 + timedelta(days=k) for k in range((block1 - block0).days + 1)]
+            for fulls in await asyncio.gather(*(day_docs(dy, t) for dy in days for t in SALE_TYPES)):
+                for full in fulls:
                     docs += 1
-                    full = await self.moloni.post(
-                        f"{doc_type}/getOne", {"company_id": self.company_id, "document_id": d["document_id"]}
-                    )
                     for p in (full or {}).get("products", []) if isinstance(full, dict) else []:
                         ref, name = str(p.get("reference", "")), str(p.get("name", ""))
                         if needle and needle not in f"{ref} {name}".lower():
@@ -484,7 +498,7 @@ class Tools:
                         row = agg.setdefault(ref + "|" + name, {"reference": ref, "name": name, "qty": 0.0, "net_value": 0.0})
                         row["qty"] += qty
                         row["net_value"] += net
-            day += timedelta(days=1)
+            block0 = block1 + timedelta(days=1)
         items = sorted(agg.values(), key=lambda r: -r["qty"])
         for r in items:
             r["net_value"] = round(r["net_value"], 2)
@@ -643,23 +657,7 @@ class Tools:
         body = {"company_id": self.company_id}
         expected = await self.moloni.post("products/count", body)
         rows = {r["product_id"]: r for r in await self.moloni.post_all_pages("products/getAll", body)}
-        cats: dict[int, dict[str, Any]] = {}
-
-        async def cat(cat_id: int) -> dict[str, Any]:
-            if cat_id not in cats:
-                c = await self.moloni.post("productCategories/getOne",
-                                           {"company_id": self.company_id, "category_id": cat_id})
-                cats[cat_id] = c if isinstance(c, dict) else {}
-            return cats[cat_id]
-
-        async def path(cat_id: int) -> list[str]:
-            names: list[str] = []
-            while cat_id and len(names) < 10:
-                c = await cat(cat_id)
-                names.insert(0, str(c.get("name") or f"#{cat_id}"))
-                cat_id = int(c.get("parent_id") or 0)
-            return names
-
+        cats = catl.Categories(self.moloni, self.company_id)
         out = []
         for p in rows.values():
             if int(p.get("has_stock") or 0) == 1:
@@ -667,16 +665,48 @@ class Tools:
             ref, name = str(p.get("reference", "")), str(p.get("name", ""))
             if needle and needle not in f"{ref} {name}".lower():
                 continue
-            names = await path(int(p.get("category_id") or 0)) or ["(sem categoria)"]
+            names = await cats.path(int(p.get("category_id") or 0)) or ["(sem categoria)"]
+            kind, why = await cats.kind(p)
+            t = int(p.get("type") or 1)
             price = float(p.get("price") or 0)
             out.append({
                 "reference": ref, "name": name, "top_category": names[0], "category": " / ".join(names),
                 "pvp_with_vat": round(price + sum(float(t.get("value") or 0) for t in p.get("taxes") or []), 2),
                 "created": str(p.get("created") or "")[:10],
+                "kind": kind, "kind_reason": why, "type": catl.PRODUCT_TYPES.get(t, str(t)),
+                "at_product_category": p.get("at_product_category") or "",
             })
-        out.sort(key=lambda r: (r["category"], r["reference"]))
+        out.sort(key=lambda r: (r["kind"] != "mercadoria", r["category"], r["reference"]))
         return {"catalogue_count": int(expected["count"]), "products_read": len(rows),
                 "filter": needle or None, "untracked": out}
+
+    async def product_update(self, *flags: str) -> Any:
+        dry, rest = self._dry(flags)
+        if rest:
+            raise CliError("usage: product-update [--dry-run] (lines and notes as JSON on stdin)")
+        return await self._catl(catl.product_update(self.moloni, self.company_id, _stdin_json(), dry_run=dry))
+
+    async def stock_reconcile(self, *args: str) -> Any:
+        args_l = list(args)
+        since = None
+        if "--since" in args_l:
+            i = args_l.index("--since")
+            if i + 1 >= len(args_l):
+                raise CliError("--since needs a date YYYY-MM-DD")
+            try:
+                since = date.fromisoformat(args_l[i + 1])
+            except ValueError:
+                raise CliError("--since needs a date YYYY-MM-DD") from None
+            del args_l[i:i + 2]
+        if any(a.startswith("--") for a in args_l) or not args_l:
+            raise CliError("usage: stock-reconcile <text> [--since YYYY-MM-DD]")
+        r = rec.Reconciler(self.moloni, self.company_id, self.hs.data_path)
+        try:
+            return await r.run(" ".join(args_l), since)
+        except rec.ReconcileError as e:
+            raise CliError(str(e)) from e
+        finally:
+            r.close()
 
     async def draft_edit(self, *args: str) -> Any:
         dry, rest = self._dry(args)
@@ -730,28 +760,54 @@ COMMANDS = {
     "stock-get": "stock_get",
     "stock-tracking": "stock_tracking",
     "stock-untracked": "stock_untracked",
+    "stock-reconcile": "stock_reconcile",
+    "product-update": "product_update",
     "draft-edit": "draft_edit",
     "draft-delete": "draft_delete",
 }
+
+
+# Commands that write to Moloni: every real run (no --dry-run) is appended to writes.jsonl.
+WRITE_COMMANDS = {"apply", "create-category", "create-product", "stock-adjust", "stock-exit", "stock-tracking",
+                  "product-update", "draft-edit", "draft-delete"}
+
+
+def _log_write(tools: "Tools", argv: list[str], stdin: str, answer: dict[str, Any]) -> None:
+    try:
+        entry = {"at": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="seconds"),
+                 "command": argv[0], "args": argv[1:], "input": stdin, **answer}
+        with open(tools.hs.data_path / "writes.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    except Exception as e:  # noqa: BLE001 — never lose the answer because of the log
+        print(f"write log failed: {e}", file=sys.stderr)
 
 
 async def main(argv: list[str]) -> int:
     if not argv or argv[0] not in COMMANDS:
         print(json.dumps({"error": "unknown command", "commands": sorted(COMMANDS), "help": __doc__}, ensure_ascii=False))
         return 2
+    logged = argv[0] in WRITE_COMMANDS and "--dry-run" not in argv[1:]
+    stdin = ""
+    if logged:
+        import io
+
+        stdin = sys.stdin.read()
+        sys.stdin = io.StringIO(stdin)
     tools = Tools()
+    answer: dict[str, Any]
+    code = 0
     try:
-        result = await getattr(tools, COMMANDS[argv[0]])(*argv[1:])
-        print(json.dumps({"ok": True, "result": result}, ensure_ascii=False, default=str))
-        return 0
+        answer = {"ok": True, "result": await getattr(tools, COMMANDS[argv[0]])(*argv[1:])}
     except TypeError as e:
-        print(json.dumps({"ok": False, "error": f"wrong arguments: {e}"}, ensure_ascii=False))
-        return 2
+        answer, code = {"ok": False, "error": f"wrong arguments: {e}"}, 2
     except Exception as e:  # noqa: BLE001 — always answer in JSON
-        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
-        return 1
+        answer, code = {"ok": False, "error": f"{type(e).__name__}: {e}"}, 1
     finally:
         await tools.close()
+    if logged:
+        _log_write(tools, argv, stdin, answer)
+    print(json.dumps(answer, ensure_ascii=False, default=str))
+    return code
 
 
 if __name__ == "__main__":
