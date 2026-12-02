@@ -15,6 +15,7 @@ from app.agent.schema import ExtractedInvoice
 from app.config import Settings
 from app.moloni_categories import fetch_categories_level
 from app.moloni_client import MoloniAPIError, MoloniClient
+from app.moloni_products import build_enable_stock_body
 
 log = logging.getLogger("agent.applier")
 
@@ -319,6 +320,22 @@ async def apply_invoice(
             pid = int(match["product_id"])
             line_product_ids[line.reference] = pid
             yield {"type": "line_matched", "reference": line.reference, "product_id": pid}
+            if int(match.get("has_stock") or 0) != 1:
+                # Products created 2026-05-03..2026-11-07 don't track stock: closing the invoice
+                # would not add the received quantity. Turn tracking on, every other field kept.
+                try:
+                    full = await client.post("products/getOne", {"company_id": company_id, "product_id": pid})
+                    res = await client.post("products/update", build_enable_stock_body(company_id, full))
+                    if isinstance(res, dict) and res.get("valid"):
+                        match["has_stock"] = 1
+                        yield {"type": "line_tracking_enabled", "reference": line.reference, "product_id": pid}
+                    else:
+                        yield {"type": "line_error", "reference": line.reference,
+                               "message": f"não consegui ligar o controlo de stock: {_moloni_error_detail(res)}"}
+                    await asyncio.sleep(_INTER_CALL_SLEEP)
+                except (MoloniAPIError, KeyError, TypeError, ValueError) as e:
+                    yield {"type": "line_error", "reference": line.reference,
+                           "message": f"não consegui ligar o controlo de stock: {e}"}
             continue
 
         if len(line.reference) > MAX_REFERENCE_LEN:
@@ -363,6 +380,22 @@ async def apply_invoice(
             await asyncio.sleep(_INTER_CALL_SLEEP)
         except MoloniAPIError as e:
             yield {"type": "line_error", "reference": line.reference, "message": str(e)}
+
+    # ── Check: every product of the invoice must track stock, or closing it adds nothing.
+    seen_pids: set[int] = set()
+    for ref, pid in line_product_ids.items():
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        try:
+            p = await client.post("products/getOne", {"company_id": company_id, "product_id": pid})
+            ok = isinstance(p, dict) and int(p.get("has_stock") or 0) == 1
+        except MoloniAPIError:
+            ok = False
+        if not ok:
+            yield {"type": "line_error", "reference": ref,
+                   "message": "o artigo continua sem controlo de stock (has_stock 0): fechar a fatura não "
+                              "lhe soma stock — corre stock-tracking"}
 
     # ── Step 4: create supplier invoice if all lines have a product_id.
     failed_lines = [l for l in extracted.lines if l.reference not in line_product_ids]

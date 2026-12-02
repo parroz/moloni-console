@@ -575,6 +575,12 @@ function ApplyEventRow({ event }: { event: ApplyEvent }) {
           ✓ <code>{event.reference}</code> → produto existente #{event.product_id}
         </div>
       );
+    case "line_tracking_enabled":
+      return (
+        <div className="agent-apply-row agent-apply-ok">
+          📦 <code>{event.reference}</code> → controlo de stock ligado (não estava)
+        </div>
+      );
     case "line_creating":
       return (
         <div className="agent-apply-row">

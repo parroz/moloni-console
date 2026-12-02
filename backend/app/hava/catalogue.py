@@ -18,6 +18,7 @@ from app.agent.applier import MAX_REFERENCE_LEN, _build_product_insert_body, _mo
 from app.moloni_categories import fetch_categories_level
 from app.moloni_client import MoloniClient
 from app.moloni_invoices import build_supplier_invoice_update
+from app.moloni_products import build_enable_stock_body
 
 LISBON = ZoneInfo("Europe/Lisbon")
 UNIT_ID = 2104808  # "Unidade", used by the whole catalogue
@@ -87,9 +88,9 @@ def _product_spec(raw: Any, n: int) -> dict[str, Any]:
     if pvp <= 0:
         raise CatalogueError(f"product {n} ({ref}): pvp_with_vat must be > 0")
     rate = _tax_rate(raw.get("tax"))
-    has_stock = raw.get("has_stock", True)
-    if not isinstance(has_stock, bool):
-        raise CatalogueError(f"product {n} ({ref}): has_stock must be true or false")
+    if raw.get("has_stock", True) is not True:
+        raise CatalogueError(f"product {n} ({ref}): products are always created with stock tracking "
+                             "(has_stock true); leave has_stock out")
     price = round(pvp / (1 + rate / 100), 4)
     return {
         "reference": ref,
@@ -100,7 +101,7 @@ def _product_spec(raw: Any, n: int) -> dict[str, Any]:
         "subcategory_name": str(raw.get("subcategory_name") or "").strip().upper(),
         "pvp_with_vat": pvp,
         "tax": rate,
-        "has_stock": has_stock,
+        "has_stock": True,
         "price_no_vat": price,
         "pvp_check": round(price * (1 + rate / 100), 2),
     }
@@ -177,7 +178,7 @@ async def create_products(m: MoloniClient, cid: int, items: list[Any], *, dry_ru
             category_id=target, unit_id=UNIT_ID, tax_id=TAXES[s["tax"]], tax_value=s["tax"],
         )
         body["ean"] = s["ean"]
-        body["has_stock"] = 1 if s["has_stock"] else 0
+        body["has_stock"] = 1  # always: products without stock tracking can't take stock movements
         try:
             res = await m.post("products/insert", body)
         except Exception as e:  # noqa: BLE001 — report per product, keep going
@@ -227,7 +228,7 @@ async def _check_lines(m: MoloniClient, cid: int, lines: Any, what: str) -> list
         if not p:
             raise CatalogueError(f"line {n}: reference {ref} does not exist in Moloni")
         if int(p.get("has_stock") or 0) != 1:
-            raise CatalogueError(f"line {n}: {ref} does not track stock")
+            raise CatalogueError(f"{p.get('reference') or ref} does not track stock: run stock-tracking first")
         checked.append((p, qty))
     return checked
 
@@ -292,6 +293,113 @@ async def stock_exit(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run
             row["warning"] = "stock below 0"
     return {"dry_run": dry_run, "type": kind, "date": when, "notes": full_notes, "lines": out,
             "document": "none: the Moloni API has no inventory-exit/breakage documents; see movement_id per line"}
+
+
+# ── stock-tracking ─────────────────────────────────────────────────────────────
+
+_VOLATILE = {"has_stock", "at_product_category", "stock"}
+
+
+def _fields(p: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in p.items() if k not in _VOLATILE}
+    out["taxes"] = [{k: v for k, v in t.items() if k != "product_tax_id"} for t in p.get("taxes") or []]
+    return out
+
+
+async def _get_one(m: MoloniClient, cid: int, product_id: int) -> dict[str, Any]:
+    p = await m.post("products/getOne", {"company_id": cid, "product_id": product_id})
+    if not isinstance(p, dict) or not p.get("product_id"):
+        raise CatalogueError(f"Moloni did not return product {product_id}: {_moloni_error_detail(p)}")
+    return p
+
+
+async def stock_tracking(m: MoloniClient, cid: int, body: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    """Turn stock tracking on (has_stock = 1) and optionally set the starting stock with a movement."""
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines:
+        raise CatalogueError('"lines" must be a list like [{"reference": "...", "qty": 1}] (qty optional)')
+    if len(lines) > MAX_BATCH:
+        raise CatalogueError(f"at most {MAX_BATCH} lines at a time")
+    notes = str(body.get("notes") or "").strip()
+    plan: list[tuple[dict[str, Any], int | None]] = []
+    seen: set[str] = set()
+    for n, ln in enumerate(lines, 1):
+        ln = ln if isinstance(ln, dict) else {}
+        ref = str(ln.get("reference") or "").strip()
+        if not ref:
+            raise CatalogueError(f"line {n}: reference is required")
+        qty: int | None = None
+        if ln.get("qty") is not None:
+            try:
+                q = float(str(ln["qty"]).replace(",", "."))
+            except ValueError:
+                raise CatalogueError(f"line {n} ({ref}): qty must be a whole number >= 0") from None
+            if q < 0 or q != int(q):
+                raise CatalogueError(f"line {n} ({ref}): qty must be a whole number >= 0")
+            qty = int(q)
+        if ref.upper() in seen:
+            raise CatalogueError(f"reference {ref} appears twice")
+        seen.add(ref.upper())
+        p = await find_by_reference(m, cid, ref)
+        if not p:
+            raise CatalogueError(f"line {n}: reference {ref} does not exist in Moloni")
+        stock = float(p.get("stock") or 0)
+        if int(p.get("has_stock") or 0) == 1 and qty is not None and qty != stock:
+            raise CatalogueError(f"{p['reference']} already tracks stock (stock {stock:g}): "
+                                 "use stock-adjust / stock-exit to change it")
+        plan.append((p, qty))
+    if not notes and any(q for p, q in plan if int(p.get("has_stock") or 0) != 1):
+        raise CatalogueError("notes are required when a qty sets stock (why, e.g. 'contagem loja 2026-12-02')")
+
+    when = datetime.now(LISBON).strftime("%Y-%m-%d %H:%M:%S")
+    out: list[dict[str, Any]] = []
+    for p, qty in plan:
+        tracked = int(p.get("has_stock") or 0) == 1
+        before = float(p.get("stock") or 0)
+        row: dict[str, Any] = {"reference": p["reference"], "name": p.get("name", ""),
+                               "has_stock_before": tracked, "stock_before": before}
+        if tracked:
+            row.update(has_stock_after=True, stock_after=before, unchanged="already tracks stock")
+            out.append(row)
+            continue
+        move = (qty - before) if qty is not None else 0
+        if dry_run:
+            row.update(has_stock_after=True, stock_after=before + move)
+            if not p.get("at_product_category"):
+                row["at_product_category"] = '"" → "M" (Moloni needs it to track stock)'
+            out.append(row)
+            continue
+        try:
+            full = await _get_one(m, cid, int(p["product_id"]))
+            res = await m.post("products/update", build_enable_stock_body(cid, full))
+            if not (isinstance(res, dict) and res.get("valid")):
+                raise CatalogueError(f"products/update refused: {_moloni_error_detail(res)}")
+            after = await _get_one(m, cid, int(p["product_id"]))
+            row["has_stock_after"] = int(after.get("has_stock") or 0) == 1
+            if full.get("at_product_category") != after.get("at_product_category"):
+                row["at_product_category"] = f'{full.get("at_product_category")!r} → {after.get("at_product_category")!r}'
+            fa, fb = _fields(full), _fields(after)
+            changed = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+            if changed:
+                row["warning"] = f"other fields changed in Moloni: {', '.join(changed)}"
+            stock_now = float(after.get("stock") or 0)
+            if qty is not None and row["has_stock_after"] and qty != stock_now:
+                mv = await m.post("productStocks/insert", {
+                    "company_id": cid, "product_id": int(p["product_id"]), "movement_date": when,
+                    "qty": qty - stock_now, "notes": notes,
+                })
+                if isinstance(mv, dict) and mv.get("valid"):
+                    row["movement_id"] = mv.get("product_stock_id")
+                else:
+                    row["error"] = f"stock movement refused: {_moloni_error_detail(mv)}"
+                stock_now = float((await _get_one(m, cid, int(p["product_id"]))).get("stock") or 0)
+            row["stock_after"] = stock_now
+        except Exception as e:  # noqa: BLE001 — report per line, keep going
+            row["error"] = str(e)
+        out.append(row)
+    return {"dry_run": dry_run, "date": when, "notes": notes or None, "lines": out,
+            ("would_enable" if dry_run else "enabled"): sum(1 for r in out if not r["has_stock_before"] and r.get("has_stock_after")
+                           and "error" not in r)}
 
 
 async def stock_get(m: MoloniClient, cid: int, body: dict[str, Any]) -> dict[str, Any]:

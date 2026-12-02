@@ -17,7 +17,8 @@ Invoices:
     import-extraction <pdf> <slug>    stdin {"raw": model output} → job + doubts
     job <job_id>                      current extraction + doubts of a job
     edit-job <job_id>                 stdin {line_edits, header_edits, remove_lines, add_lines}
-    apply <job_id>                    create products + draft invoice in Moloni
+    apply <job_id>                    create products + draft invoice in Moloni; every product tracks
+                                      stock (reused ones switched on → tracking_enabled)
 New supplier:
     onboard <pdf>                     stdin {supplier_name, supplier_vat, supplier_country, brand}
                                       → Moloni facts, examples and the rulebook guide
@@ -42,12 +43,16 @@ Customers (customers.db, built from Moloni; contacts only in `customer`):
     customers-sync [full|reclassify]  refresh from Moloni (runs daily by itself)
 Moloni writes outside invoices (only after a clear "sim" in the group; --dry-run first shows the plan):
     create-product [--dry-run]        stdin one product or a list: {reference, name, category_id,
-                                      subcategory_name, pvp_with_vat, tax: "23%", has_stock: true}
-                                      price = round(PVP/1.23, 4); refuses existing references
+                                      subcategory_name, pvp_with_vat, tax: "23%"}
+                                      price = round(PVP/1.23, 4); refuses existing references;
+                                      always created with stock tracking (has_stock = 1)
     stock-adjust [--dry-run]          stdin {"lines": [{"reference", "qty"}], "notes"} → stock entry, before/after
     stock-exit [--dry-run]            stdin {"type": "saida_inventario"|"nota_quebra", "lines": [...], "notes",
                                       "allow_negative": false} → stock out, before/after
     stock-get                         stdin {"references": [...]} → stock and PVP (read-only)
+    stock-tracking [--dry-run]        stdin {"lines": [{"reference", "qty"?}], "notes"} → has_stock = 1,
+                                      every other field kept; qty sets the starting stock (movement)
+    stock-untracked [text]            products with has_stock = 0 (read-only; hava.sh writes the CSV)
     draft-edit <doc_id> [--dry-run]   stdin {"header": {...}, "lines": [{"product_id", "qty"|"price"|...}],
                                       "remove_lines": [product_id]} → only supplier-invoice drafts
     draft-delete <doc_id> [--dry-run] delete a supplier-invoice draft (never a closed one)
@@ -311,13 +316,15 @@ class Tools:
         if hard:
             return {"applied": False, "blocking_doubts": hard}
         self.store.update_job(job.id, status="applying")
-        created, matched, errors, document_id = [], [], [], None
+        created, matched, tracking, errors, document_id = [], [], [], [], None
         async for ev in apply_invoice(inv, self.moloni, self.settings):
             t = ev.get("type")
             if t == "line_created":
                 created.append(ev["reference"])
             elif t == "line_matched":
                 matched.append(ev["reference"])
+            elif t == "line_tracking_enabled":
+                tracking.append(ev["reference"])
             elif t in ("line_error", "invoice_error"):
                 errors.append(f"{ev.get('reference', 'fatura')}: {ev.get('message')}")
             elif t == "invoice_created":
@@ -331,6 +338,7 @@ class Tools:
             "console_url": f"{self.hs.console_base_url}/invoices/{document_id}" if document_id else None,
             "products_created": len(created),
             "products_existing": len(matched),
+            "tracking_enabled": tracking,
             "errors": errors,
         }
 
@@ -623,6 +631,53 @@ class Tools:
     async def stock_get(self) -> Any:
         return await self._catl(catl.stock_get(self.moloni, self.company_id, _stdin_json()))
 
+    async def stock_tracking(self, *flags: str) -> Any:
+        dry, rest = self._dry(flags)
+        if rest:
+            raise CliError("usage: stock-tracking [--dry-run] (lines and notes as JSON on stdin)")
+        return await self._catl(catl.stock_tracking(self.moloni, self.company_id, _stdin_json(), dry_run=dry))
+
+    async def stock_untracked(self, *text: str) -> Any:
+        """Whole catalogue → products that don't track stock (has_stock = 0), optional text filter."""
+        needle = " ".join(text).strip().lower()
+        body = {"company_id": self.company_id}
+        expected = await self.moloni.post("products/count", body)
+        rows = {r["product_id"]: r for r in await self.moloni.post_all_pages("products/getAll", body)}
+        cats: dict[int, dict[str, Any]] = {}
+
+        async def cat(cat_id: int) -> dict[str, Any]:
+            if cat_id not in cats:
+                c = await self.moloni.post("productCategories/getOne",
+                                           {"company_id": self.company_id, "category_id": cat_id})
+                cats[cat_id] = c if isinstance(c, dict) else {}
+            return cats[cat_id]
+
+        async def path(cat_id: int) -> list[str]:
+            names: list[str] = []
+            while cat_id and len(names) < 10:
+                c = await cat(cat_id)
+                names.insert(0, str(c.get("name") or f"#{cat_id}"))
+                cat_id = int(c.get("parent_id") or 0)
+            return names
+
+        out = []
+        for p in rows.values():
+            if int(p.get("has_stock") or 0) == 1:
+                continue
+            ref, name = str(p.get("reference", "")), str(p.get("name", ""))
+            if needle and needle not in f"{ref} {name}".lower():
+                continue
+            names = await path(int(p.get("category_id") or 0)) or ["(sem categoria)"]
+            price = float(p.get("price") or 0)
+            out.append({
+                "reference": ref, "name": name, "top_category": names[0], "category": " / ".join(names),
+                "pvp_with_vat": round(price + sum(float(t.get("value") or 0) for t in p.get("taxes") or []), 2),
+                "created": str(p.get("created") or "")[:10],
+            })
+        out.sort(key=lambda r: (r["category"], r["reference"]))
+        return {"catalogue_count": int(expected["count"]), "products_read": len(rows),
+                "filter": needle or None, "untracked": out}
+
     async def draft_edit(self, *args: str) -> Any:
         dry, rest = self._dry(args)
         if len(rest) != 1:
@@ -673,6 +728,8 @@ COMMANDS = {
     "stock-adjust": "stock_adjust",
     "stock-exit": "stock_exit",
     "stock-get": "stock_get",
+    "stock-tracking": "stock_tracking",
+    "stock-untracked": "stock_untracked",
     "draft-edit": "draft_edit",
     "draft-delete": "draft_delete",
 }

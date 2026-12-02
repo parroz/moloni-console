@@ -250,7 +250,7 @@ async def run_apply(
 
     Event shapes (all have a `type` field):
       started | subcategory_lookup | subcategory_created | products_indexing
-      line_matched | line_creating | line_created | line_error
+      line_matched | line_tracking_enabled | line_creating | line_created | line_error
       invoice_creating | invoice_created | invoice_error | done
     """
     require_auth(request)
